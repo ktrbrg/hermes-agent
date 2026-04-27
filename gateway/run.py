@@ -1110,23 +1110,83 @@ class GatewayRunner:
         enabled and the model supports Priority Processing / Anthropic fast
         mode, attach `request_overrides` so the API call is marked
         accordingly.
+
+        When smart_model_routing is enabled, short/simple prompts are
+        routed to the cheap_model (local) instead of the default (cloud).
         """
         from hermes_cli.models import resolve_fast_mode_overrides
 
+        # ── Smart model routing ───────────────────────────────────────────
+        model_to_use = model
+        runtime_to_use = dict(runtime_kwargs)  # shallow copy, will override
+
+        def _is_simple_prompt(text: str) -> bool:
+            """Bepaal of een prompt 'simpel' is en naar de cheap model kan."""
+            if not isinstance(text, str) or not text.strip():
+                return False
+            max_chars = int(smart.get("max_simple_chars", 120))
+            max_words = int(smart.get("max_simple_words", 15))
+            char_count = len(text)
+            word_count = len(text.split())
+            if char_count > max_chars or word_count > max_words:
+                return False
+            lower = text.lower()
+            complex_keywords = [
+                "analyse", "analyseren", "leg uit", "uitleg", "uitleggen",
+                "samenvatting", "samenvatten", "rapport", "verslag",
+                "vergelijking", "vergelijken", "onderzoek",
+                "aanbeveling", "aanbevelingen", "advies",
+                "uitgebreid", "gedetailleerd", "diepgaand",
+                "implicatie", "implicaties", "consequenties",
+                "optimalisatie", "optimaliseren", "verbeteren",
+            ]
+            for kw in complex_keywords:
+                if kw in lower:
+                    return False
+            generative_prefixes = ["schrijf", "maak een", "creëer", "genereer", "bedenk"]
+            for prefix in generative_prefixes:
+                if lower.startswith(prefix):
+                    return False
+            return True
+
+        try:
+            from hermes_cli.config import load_config
+            cfg = load_config()
+            smart = cfg.get("smart_model_routing", {})
+            if smart.get("enabled", False) and _is_simple_prompt(user_message):
+                cheap = smart.get("cheap_model", {})
+                if cheap.get("provider") and cheap.get("model"):
+                    cheap_provider_name = cheap["provider"]
+                    cheap_model_name = cheap["model"]
+                    cps = cfg.get("custom_providers", [])
+                    matched = None
+                    if isinstance(cps, list):
+                        matched = next(
+                            (cp for cp in cps if isinstance(cp, dict) and cp.get("name") == cheap_provider_name),
+                            None,
+                        )
+                    model_to_use = cheap_model_name
+                    runtime_to_use["provider"] = cheap_provider_name
+                    if matched:
+                        runtime_to_use["base_url"] = matched.get("base_url", runtime_kwargs.get("base_url"))
+                        runtime_to_use["api_key"] = matched.get("api_key", runtime_kwargs.get("api_key"))
+        except Exception:
+            pass  # Fall back to default on any error
+
         runtime = {
-            "api_key": runtime_kwargs.get("api_key"),
-            "base_url": runtime_kwargs.get("base_url"),
-            "provider": runtime_kwargs.get("provider"),
-            "api_mode": runtime_kwargs.get("api_mode"),
-            "command": runtime_kwargs.get("command"),
-            "args": list(runtime_kwargs.get("args") or []),
-            "credential_pool": runtime_kwargs.get("credential_pool"),
+            "api_key": runtime_to_use.get("api_key"),
+            "base_url": runtime_to_use.get("base_url"),
+            "provider": runtime_to_use.get("provider"),
+            "api_mode": runtime_to_use.get("api_mode"),
+            "command": runtime_to_use.get("command"),
+            "args": list(runtime_to_use.get("args") or []),
+            "credential_pool": runtime_to_use.get("credential_pool"),
         }
         route = {
-            "model": model,
+            "model": model_to_use,
             "runtime": runtime,
             "signature": (
-                model,
+                model_to_use,
                 runtime["provider"],
                 runtime["base_url"],
                 runtime["api_mode"],

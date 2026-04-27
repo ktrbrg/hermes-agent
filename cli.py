@@ -3290,23 +3290,94 @@ class HermesCLI:
         toggled `/fast` on and the current model supports Priority
         Processing / Anthropic fast mode, attach `request_overrides` so the
         API call is marked accordingly.
+
+        When smart_model_routing is enabled, short/simple prompts are
+        routed to the cheap_model (local) instead of the default (cloud).
         """
         from hermes_cli.models import resolve_fast_mode_overrides
 
+        # ── Smart model routing ───────────────────────────────────────────
+        model_to_use = self.model
+        provider_to_use = self.provider
+        base_url_to_use = self.base_url
+        api_key_to_use = self.api_key
+
+        def _is_simple_prompt(text: str) -> bool:
+            """Bepaal of een prompt 'simpel' is en naar de cheap model kan."""
+            if not isinstance(text, str) or not text.strip():
+                return False
+
+            # Threshold: korte prompts
+            max_chars = int(smart.get("max_simple_chars", 120))
+            max_words = int(smart.get("max_simple_words", 15))
+            char_count = len(text)
+            word_count = len(text.split())
+
+            if char_count > max_chars or word_count > max_words:
+                return False
+
+            # Complex keywords — deze vragen om analyse/uitleg/creatie
+            lower = text.lower()
+            complex_keywords = [
+                "analyse", "analyseren", "leg uit", "uitleg", "uitleggen",
+                "samenvatting", "samenvatten", "rapport", "verslag",
+                "vergelijking", "vergelijken", "onderzoek",
+                "aanbeveling", "aanbevelingen", "advies",
+                "uitgebreid", "gedetailleerd", "diepgaand",
+                "implicatie", "implicaties", "consequenties",
+                "optimalisatie", "optimaliseren", "verbeteren",
+            ]
+            for kw in complex_keywords:
+                if kw in lower:
+                    return False
+
+            # Generative tasks (schrijven, maken, creëren)
+            generative_prefixes = ["schrijf", "maak een", "creëer", "genereer", "bedenk"]
+            for prefix in generative_prefixes:
+                if lower.startswith(prefix):
+                    return False
+
+            return True
+
+        try:
+            smart = CLI_CONFIG.get("smart_model_routing", {})
+            if smart.get("enabled", False) and _is_simple_prompt(user_message):
+                cheap = smart.get("cheap_model", {})
+                if cheap.get("provider") and cheap.get("model"):
+                    cheap_provider_name = cheap["provider"]
+                    cheap_model_name = cheap["model"]
+                    cps = CLI_CONFIG.get("custom_providers", [])
+                    matched = None
+                    if isinstance(cps, list):
+                        matched = next(
+                            (cp for cp in cps if isinstance(cp, dict) and cp.get("name") == cheap_provider_name),
+                            None,
+                        )
+                    if matched:
+                        model_to_use = cheap_model_name
+                        provider_to_use = matched.get("name", cheap_provider_name)
+                        base_url_to_use = matched.get("base_url", base_url_to_use)
+                        api_key_to_use = matched.get("api_key", api_key_to_use)
+                    else:
+                        model_to_use = cheap_model_name
+                        provider_to_use = cheap_provider_name
+        except Exception:
+            pass  # Fall back to default on any error
+
         runtime = {
-            "api_key": self.api_key,
-            "base_url": self.base_url,
-            "provider": self.provider,
+            "api_key": api_key_to_use,
+            "base_url": base_url_to_use,
+            "provider": provider_to_use,
             "api_mode": self.api_mode,
             "command": self.acp_command,
             "args": list(self.acp_args or []),
             "credential_pool": getattr(self, "_credential_pool", None),
         }
         route = {
-            "model": self.model,
+            "model": model_to_use,
             "runtime": runtime,
             "signature": (
-                self.model,
+                model_to_use,
                 runtime["provider"],
                 runtime["base_url"],
                 runtime["api_mode"],
